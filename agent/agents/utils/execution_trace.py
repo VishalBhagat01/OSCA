@@ -1,18 +1,30 @@
+"""Ordered, non-blocking execution trace emitter."""
+
 from datetime import datetime, timezone
+import queue
 import threading
 import requests
 
 
-# Shared session for HTTP connection reuse (TCP keepalive)
 _callback_session = requests.Session()
+_event_queue: queue.Queue = queue.Queue(maxsize=1000)
 
 
-def _fire_and_forget_post(url: str, json_data: dict, headers: dict):
-    """Post to callback URL without blocking the caller thread."""
-    try:
-        _callback_session.post(url, json=json_data, headers=headers, timeout=3.0)
-    except Exception as err:
-        print(f"[ExecutionTrace] Could not post event to callback: {err}")
+def _dispatcher_loop() -> None:
+    """Single background worker that delivers callbacks in strict FIFO order."""
+    while True:
+        item = _event_queue.get()
+        try:
+            url, payload, headers = item
+            _callback_session.post(url, json=payload, headers=headers, timeout=3.0)
+        except Exception as err:
+            print(f"[ExecutionTrace] Could not post event to callback: {err}")
+        finally:
+            _event_queue.task_done()
+
+
+_dispatcher_thread = threading.Thread(target=_dispatcher_loop, daemon=True)
+_dispatcher_thread.start()
 
 
 def emit_trace_event(
@@ -22,7 +34,7 @@ def emit_trace_event(
     message: str,
     details: dict | None = None,
 ) -> dict:
-    """Create a trace event and post it to the callback URL (non-blocking)."""
+    """Create a trace event and enqueue it for ordered, non-blocking callback delivery."""
     event = {
         "node": node,
         "status": status,
@@ -37,13 +49,10 @@ def emit_trace_event(
         if state.get("callback_token"):
             headers["x-agent-callback-token"] = state["callback_token"]
 
-        # Fire-and-forget: don't block the agent thread
-        thread = threading.Thread(
-            target=_fire_and_forget_post,
-            args=(callback_url, {"event": event}, headers),
-            daemon=True,
-        )
-        thread.start()
+        try:
+            _event_queue.put_nowait((callback_url, {"event": event}, headers))
+        except queue.Full:
+            print("[ExecutionTrace] Callback queue full; dropping trace event.")
 
     return event
 

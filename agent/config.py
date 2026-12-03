@@ -4,7 +4,6 @@ Loads environment variables from .env and exposes typed, validated settings.
 """
 
 import os
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from dotenv import load_dotenv
@@ -87,6 +86,27 @@ class AgentSettings:
     llm_cache_max_entries: int = field(
         default_factory=lambda: int(os.getenv("LLM_CACHE_MAX_ENTRIES", "1000"))
     )
+    sandbox_mode: str = field(
+        default_factory=lambda: os.getenv("SANDBOX_MODE", "docker").strip().lower()
+    )
+    sandbox_python_image: str = field(
+        default_factory=lambda: os.getenv("SANDBOX_PYTHON_IMAGE", "osa-sandbox-python:3.11")
+    )
+    sandbox_node_image: str = field(
+        default_factory=lambda: os.getenv("SANDBOX_NODE_IMAGE", "osa-sandbox-node:20")
+    )
+    sandbox_timeout_seconds: int = field(
+        default_factory=lambda: int(os.getenv("SANDBOX_TIMEOUT_SECONDS", "30"))
+    )
+    sandbox_mem_limit: str = field(
+        default_factory=lambda: os.getenv("SANDBOX_MEM_LIMIT", "512m")
+    )
+    sandbox_cpus: float = field(
+        default_factory=lambda: float(os.getenv("SANDBOX_CPUS", "1.0"))
+    )
+    sandbox_pids_limit: int = field(
+        default_factory=lambda: int(os.getenv("SANDBOX_PIDS_LIMIT", "128"))
+    )
 
     gemini: GeminiConfig = field(default_factory=GeminiConfig)
     ollama: OllamaConfig = field(default_factory=OllamaConfig)
@@ -99,6 +119,24 @@ class AgentSettings:
     @property
     def allowed_callback_hosts(self) -> set[str]:
         return {host.strip() for host in self.callback_allowed_hosts.split(",") if host.strip()}
+
+
+def validate_settings(cfg: AgentSettings | None = None) -> None:
+    """Fail fast on startup if mandatory security credentials or provider keys are missing."""
+    active_cfg = cfg or settings
+    missing: list[str] = []
+
+    if not active_cfg.agent_api_key or not active_cfg.agent_api_key.strip():
+        missing.append("AGENT_API_KEY")
+
+    if active_cfg.llm_provider == "gemini" and not active_cfg.gemini.api_key.strip():
+        missing.append("GEMINI_API_KEY")
+
+    if missing:
+        raise RuntimeError(
+            f"Missing required agent configuration: {', '.join(missing)}. "
+            "Refusing to start with empty credentials."
+        )
 
 
 settings = AgentSettings()

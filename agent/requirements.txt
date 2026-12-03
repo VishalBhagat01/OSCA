@@ -9,3 +9,5 @@ langchain-google-genai
 langchain-nvidia-ai-endpoints
 pydantic
 python-dotenv
+docker
+pytest

@@ -13,9 +13,11 @@ Fallback behaviour:
   and fallback are fully transparent.
 """
 
+import contextvars
 import logging
 import random
 import re
+import threading
 import time
 
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -29,11 +31,15 @@ if settings.llm_cache_enabled:
     init_llm_cache(max_entries=settings.llm_cache_max_entries)
 
 _llm_instance = None
+_llm_lock = threading.Lock()
 
-# ── Sticky fallback state ───────────────────────────────────────────────────
-# Once Gemini's quota is exhausted during a pipeline run, we latch onto
-# Nemotron for ALL subsequent calls so we don't keep hitting the quota wall.
-_fallback_active: bool = False
+# ── Per-run / per-context sticky fallback state ─────────────────────────────
+# Isolated per concurrent request/task via ContextVar so parallel runs never
+# overwrite each other's fallback state.
+_fallback_active_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "osa_llm_fallback_active",
+    default=False,
+)
 
 # ── Error classification helpers ────────────────────────────────────────────
 
@@ -190,45 +196,41 @@ def get_provider_name() -> str:
 
 
 def get_active_provider_name() -> str:
-    """Return the provider currently serving requests.
-
-    If fallback has been activated, returns ``"nvidia-nemotron"`` even though
-    the configured provider is ``"gemini"``.
-    """
-    if _fallback_active:
+    """Return the provider currently serving requests in this execution context."""
+    if _fallback_active_var.get():
         return "nvidia-nemotron"
     return settings.llm_provider
 
 
 def reset_fallback() -> None:
-    """Reset the sticky fallback so subsequent calls use the primary provider again.
-
-    Useful at the start of a new pipeline run or after a cooldown period.
-    """
-    global _fallback_active
-    if _fallback_active:
+    """Reset the sticky fallback for the current execution context."""
+    if _fallback_active_var.get():
         logger.info("[LLM Fallback] Sticky fallback reset — next call will try primary provider again.")
-        _fallback_active = False
+        _fallback_active_var.set(False)
 
 
 def get_llm():
-    """Get or create the singleton LLM instance."""
+    """Get or create the singleton LLM instance in a thread-safe manner."""
     global _llm_instance
     if _llm_instance is not None:
         return _llm_instance
 
-    provider = get_provider_name()
-    factory = _PROVIDERS.get(provider)
+    with _llm_lock:
+        if _llm_instance is not None:
+            return _llm_instance
 
-    if factory is None:
-        supported = ", ".join(sorted(_PROVIDERS.keys()))
-        raise ValueError(
-            f"Unknown LLM_PROVIDER='{provider}'. Supported: {supported}"
-        )
+        provider = get_provider_name()
+        factory = _PROVIDERS.get(provider)
 
-    logger.info("Initializing LLM provider: %s", provider)
-    _llm_instance = factory()
-    return _llm_instance
+        if factory is None:
+            supported = ", ".join(sorted(_PROVIDERS.keys()))
+            raise ValueError(
+                f"Unknown LLM_PROVIDER='{provider}'. Supported: {supported}"
+            )
+
+        logger.info("Initializing LLM provider: %s", provider)
+        _llm_instance = factory()
+        return _llm_instance
 
 
 # ── Unified generate_response() with automatic sticky fallback ─────────────
@@ -250,12 +252,11 @@ def _can_use_fallback(provider_used: str) -> bool:
 
 
 def _activate_sticky_fallback() -> None:
-    """Latch onto the fallback provider for ALL subsequent calls."""
-    global _fallback_active
-    if not _fallback_active:
-        _fallback_active = True
+    """Latch onto the fallback provider for subsequent calls in this execution context."""
+    if not _fallback_active_var.get():
+        _fallback_active_var.set(True)
         logger.warning(
-            "[LLM Fallback] Sticky fallback ACTIVATED — all subsequent calls "
+            "[LLM Fallback] Sticky fallback ACTIVATED for current run — subsequent calls "
             "will use NVIDIA Nemotron until reset."
         )
 
@@ -289,7 +290,7 @@ def generate_response(prompt, *, config=None, **kwargs) -> str:
     provider_used = get_provider_name()
 
     # ── If sticky fallback is already active, go directly to Nemotron ───
-    if _fallback_active and _can_use_fallback(provider_used):
+    if _fallback_active_var.get() and _can_use_fallback(provider_used):
         fallback = _get_fallback_llm()
         response = fallback.invoke(prompt, config=config, **kwargs)
         logger.info("[LLM] Response generated via fallback provider: nvidia-nemotron (sticky)")
@@ -358,7 +359,7 @@ def generate_structured_response(prompt, schema, *, config=None, **kwargs):
     provider_used = get_provider_name()
 
     # ── If sticky fallback is already active, go directly to Nemotron ───
-    if _fallback_active and _can_use_fallback(provider_used):
+    if _fallback_active_var.get() and _can_use_fallback(provider_used):
         fallback = _get_fallback_llm()
         structured_fallback = fallback.with_structured_output(schema)
         result = structured_fallback.invoke(prompt, config=config, **kwargs)

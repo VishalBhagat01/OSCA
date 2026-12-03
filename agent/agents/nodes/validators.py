@@ -83,15 +83,19 @@ def validation_node(state: AgentState) -> dict:
 
     proposed_patch = state.get("proposed_patch", {})
     diff = state.get("patch") or proposed_patch.get("diff", "")
+    generation_error = state.get("patch_generation_error")
     allowed_files = state.get("selected_files", [])
     plan = state.get("plan") or state.get("analysis", {})
     test_plan = plan.get("test_plan", [])
 
-    validation_result = validate_patch(
-        diff=diff,
-        allowed_files=allowed_files,
-        test_plan=test_plan,
-    )
+    if generation_error and not diff:
+        validation_result = {"valid": False, "error": generation_error, "changed_files": []}
+    else:
+        validation_result = validate_patch(
+            diff=diff,
+            allowed_files=allowed_files,
+            test_plan=test_plan,
+        )
 
     validation_passed = validation_result.get("valid", False)
     validation_error = validation_result.get("error")

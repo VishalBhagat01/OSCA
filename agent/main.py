@@ -1,6 +1,8 @@
 """FastAPI service entrypoint for the Sentra AI (OSA) Agent."""
 
+import hmac
 import logging
+from contextlib import asynccontextmanager
 from typing import Any, List, Optional
 
 from fastapi import FastAPI, HTTPException, Request
@@ -8,7 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from config import settings
+from config import settings, validate_settings
+from git_utils.clone_repo import cleanup_stale_workspaces
 from git_utils.repo_info import repo_info
 from git_utils.issue_details import get_issue_details
 from agents.nodes.draft_pr import generate_pr_draft
@@ -22,7 +25,17 @@ logging.basicConfig(
 logger = logging.getLogger("osa.agent")
 logger.info("LLM provider: %s", get_active_provider_name())
 
-app = FastAPI(title="Sentra AI Agent Service", version="1.0.0")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    validate_settings(settings)
+    removed = cleanup_stale_workspaces()
+    if removed:
+        logger.info("Cleaned up %d stale workspace(s) on startup.", removed)
+    yield
+
+
+app = FastAPI(title="Sentra AI Agent Service", version="1.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -34,8 +47,12 @@ app.add_middleware(
 
 @app.middleware("http")
 async def require_agent_api_key(request: Request, call_next):
+    if request.url.path in ("/", "/health"):
+        return await call_next(request)
+
     configured_key = settings.agent_api_key
-    if configured_key and request.url.path != "/" and request.headers.get("x-api-key") != configured_key:
+    provided_key = request.headers.get("x-api-key") or ""
+    if not configured_key or not hmac.compare_digest(provided_key, configured_key):
         return JSONResponse(status_code=401, content={"detail": "Unauthorized."})
     return await call_next(request)
 
@@ -49,6 +66,7 @@ class RepoURL(BaseModel):
 
 
 class AnalyzeIssueRequest(BaseModel):
+    run_id: Optional[str] = None
     repo_url: str
     issue_number: int = 0
     issue_title: str
@@ -87,6 +105,11 @@ class DraftPRRequest(BaseModel):
 @app.get("/")
 def home():
     return {"message": "Agent Running"}
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok"}
 
 
 @app.post("/repo-info")

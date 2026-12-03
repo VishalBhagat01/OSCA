@@ -1,67 +1,59 @@
-from git import Repo
-import os
-import shutil
+"""Workspace cloning and per-run isolation helpers."""
+
 import hashlib
-import tempfile
+import os
+import re
+import shutil
+import time
+from git import Repo
 
 
 def get_repo_name(repo_url: str) -> str:
     return repo_url.rstrip("/").split("/")[-1].replace(".git", "")
 
 
-def clone_or_update_repo(repo_url: str) -> str:
-    """Clone or update a repository with optimized git operations.
+def _sanitize_run_id(run_id: str | None) -> str:
+    if not run_id:
+        return ""
+    return re.sub(r"[^a-zA-Z0-9_-]", "", str(run_id))[:48]
 
-    Optimizations:
-    - Shallow clone (--depth 1) skips full history — massive speedup on large repos
-    - Single-branch avoids fetching all branches
-    - Fetch --depth 1 for updates instead of full fetch
+
+def clone_or_update_repo(repo_url: str, run_id: str | None = None) -> str:
+    """Clone or update a repository into an isolated workspace.
+
+    When *run_id* is provided, creates a dedicated per-run directory so
+    concurrent worker jobs on the same repository never collide.
     """
+    from config import settings
+
     repo_name = get_repo_name(repo_url)
     repo_key = hashlib.sha256(repo_url.encode("utf-8")).hexdigest()[:12]
-
-    # Store cloned repos in OS temp directory completely isolated from OSA project git repo.
-    # This ensures uvicorn's StatReload watcher does not reload the server during patch generation
-    # and ensures git commands can never ascend to the parent OSA repository.
-    from config import settings
+    safe_run_id = _sanitize_run_id(run_id)
 
     base_dir = settings.repos_dir
     os.makedirs(base_dir, exist_ok=True)
 
-    # Keep repositories with identical names (but different owners) isolated.
-    repo_path = os.path.join(base_dir, f"{repo_name}-{repo_key}")
+    dir_name = f"{repo_name}-{repo_key}-{safe_run_id}" if safe_run_id else f"{repo_name}-{repo_key}"
+    repo_path = os.path.join(base_dir, dir_name)
     git_dir = os.path.join(repo_path, ".git")
 
-    # First time: shallow clone (--depth 1, --single-branch)
     if not os.path.exists(repo_path) or not os.path.isdir(git_dir):
         if os.path.exists(repo_path):
             shutil.rmtree(repo_path, ignore_errors=True)
-        print("Cloning repository (shallow)...")
         Repo.clone_from(
             repo_url,
             repo_path,
             depth=1,
             single_branch=True,
         )
-
-    # Repository already exists: fast update
     else:
-        print("Repository already exists. Updating it...")
-
         try:
             repo = Repo(repo_path, search_parent_directories=False)
-
-            # Discard any changes made locally
             repo.git.reset("--hard")
-
-            # Shallow fetch only latest changes
             repo.remotes.origin.fetch(depth=1)
-
             default_branch = repo.active_branch.name
             repo.git.reset("--hard", f"origin/{default_branch}")
-
-        except Exception as error:
-            print(f"Repository update failed ({error}). Re-cloning...")
+        except Exception:
             shutil.rmtree(repo_path, ignore_errors=True)
             Repo.clone_from(
                 repo_url,
@@ -71,3 +63,32 @@ def clone_or_update_repo(repo_url: str) -> str:
             )
 
     return repo_path
+
+
+def cleanup_workspace(repo_path: str) -> None:
+    """Remove an ephemeral per-run repository workspace."""
+    if repo_path and os.path.exists(repo_path):
+        shutil.rmtree(repo_path, ignore_errors=True)
+
+
+def cleanup_stale_workspaces(max_age_seconds: int = 7200) -> int:
+    """Remove abandoned workspace directories older than *max_age_seconds*."""
+    from config import settings
+
+    base_dir = settings.repos_dir
+    if not os.path.isdir(base_dir):
+        return 0
+
+    now = time.time()
+    removed = 0
+    for entry in os.scandir(base_dir):
+        if not entry.is_dir():
+            continue
+        try:
+            age = now - entry.stat().st_mtime
+            if age > max_age_seconds:
+                shutil.rmtree(entry.path, ignore_errors=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed

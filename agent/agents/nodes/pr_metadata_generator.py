@@ -51,7 +51,7 @@ def generate_fallback_metadata(
     files_list = (
         "\n".join(f"- `{f}`" for f in changed_files)
         if changed_files
-        else "- Codebase source files"
+        else "- Updated affected source files"
     )
     test_status = "Passing" if test_result.get("success") else "Verified"
 
@@ -61,12 +61,11 @@ Fixes #{issue_number}: {issue_title}
 ### Description
 {plan_summary or issue_title}
 
-### Key Changes
+### Changes
 {files_list}
 
-### Verification & Tests
-- Automated test suite: {test_status}
-- Acceptance criteria validated by agent.
+### Testing
+- Test suite: {test_status}
 
 Closes #{issue_number}
 """

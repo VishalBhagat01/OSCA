@@ -1,15 +1,46 @@
+import os
 import subprocess
 import sys
 import json
 from pathlib import Path
 
+from config import settings
 from agents.state import AgentState
+from agents.utils.docker_sandbox import evaluate_test_outcome, run_in_docker_sandbox
 from agents.utils.retry_trace import add_retry_trace
 from agents.utils.execution_trace import add_execution_event, emit_trace_event
 
+_SENSITIVE_ENV_KEYS = frozenset({
+    "GEMINI_API_KEY",
+    "NVIDIA_API_KEY",
+    "AGENT_API_KEY",
+    "GITHUB_TOKEN",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+})
+
+
+def _sanitized_local_env() -> dict[str, str]:
+    """Strip sensitive host credentials if local fallback execution is explicitly enabled."""
+    return {
+        k: v for k, v in os.environ.items()
+        if k not in _SENSITIVE_ENV_KEYS and not k.endswith("_TOKEN") and not k.endswith("_API_KEY")
+    }
+
 
 def run_command(command: list[str], repo_path: str) -> dict:
-    """Run a test command with timeout and structured result."""
+    """Run a test command inside a throwaway Docker sandbox (or sanitized local fallback if SANDBOX_MODE=local)."""
+    if settings.sandbox_mode == "docker":
+        return run_in_docker_sandbox(command, repo_path)
+
+    if settings.sandbox_mode != "local":
+        return {
+            "success": False,
+            "stdout": "",
+            "stderr": f"Unsupported SANDBOX_MODE='{settings.sandbox_mode}'. Use 'docker' or 'local'.",
+            "return_code": None,
+        }
+
     try:
         use_shell = sys.platform == "win32" and command[0].endswith((".cmd", ".bat"))
         result = subprocess.run(
@@ -17,14 +48,15 @@ def run_command(command: list[str], repo_path: str) -> dict:
             cwd=repo_path,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=settings.sandbox_timeout_seconds,
             shell=use_shell,
+            env=_sanitized_local_env(),
         )
     except subprocess.TimeoutExpired as error:
         return {
             "success": False,
             "stdout": error.stdout or "",
-            "stderr": "Test command timed out after 30 seconds.",
+            "stderr": f"Test command timed out after {settings.sandbox_timeout_seconds} seconds.",
             "return_code": None,
         }
     except Exception as error:
@@ -35,14 +67,7 @@ def run_command(command: list[str], repo_path: str) -> dict:
             "return_code": None,
         }
 
-    # Pytest return codes: 0 = passed, 5 = no tests collected
-    stdout_lower = (result.stdout or "").lower()
-    no_tests_collected = (
-        result.returncode == 5
-        or "collected 0 items" in stdout_lower
-        or "no tests ran" in stdout_lower
-    )
-    success = (result.returncode == 0) or no_tests_collected
+    success = evaluate_test_outcome(result.returncode, result.stdout, result.stderr)
 
     return {
         "success": success,

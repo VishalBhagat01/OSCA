@@ -1,7 +1,50 @@
-.agents
-.vscode
-workspaces/
+# Secrets & environment files (keep *.example templates tracked)
+.env
+.env.*
+!.env.example
+!.env.docker.example
+*.pem
+*.key
+credentials.json
+token.json
+
+# Tooling & IDE
+.agents/
+.vscode/
+.idea/
 graphify-out/
+.DS_Store
+Thumbs.db
+
+# Runtime & temporary workspaces
+workspaces/
 cloned_repos/
+repos/
+tmp/
+temp/
 backend/tmp/
-*.log
+logs/
+*.log
+
+# Node.js
+node_modules/
+dist/
+dist-ssr/
+coverage/
+*.local
+
+# Python
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3

@@ -1,0 +1,213 @@
+services:
+  mongodb:
+    image: mongo:7
+    restart: unless-stopped
+    volumes:
+      - osa_mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - osa_internal
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - osa_redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - osa_internal
+
+  # Restricted Docker API proxy: allows container lifecycle only (no volumes/swarm/exec/host networks)
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:latest
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+      IMAGES: 1
+      INFO: 1
+      POST: 1
+      NETWORKS: 0
+      VOLUMES: 0
+      EXEC: 0
+      SYSTEM: 0
+      SERVICES: 0
+      TASKS: 0
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - osa_internal
+
+  # Build sandbox runner images with: docker compose --profile sandbox build
+  sandbox-python:
+    image: ${SANDBOX_PYTHON_IMAGE:-osa-sandbox-python:3.11}
+    build:
+      context: ./sandbox
+      dockerfile: python.Dockerfile
+    profiles: ["sandbox"]
+
+  sandbox-node:
+    image: ${SANDBOX_NODE_IMAGE:-osa-sandbox-node:20}
+    build:
+      context: ./sandbox
+      dockerfile: node.Dockerfile
+    profiles: ["sandbox"]
+
+  agent:
+    build:
+      context: ./agent
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      docker-socket-proxy:
+        condition: service_started
+    environment:
+      AGENT_API_KEY: ${AGENT_API_KEY:?AGENT_API_KEY must be set}
+      LLM_PROVIDER: ${LLM_PROVIDER:-gemini}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
+      GEMINI_TEMPERATURE: ${GEMINI_TEMPERATURE:-0.2}
+      GEMINI_MAX_TOKENS: ${GEMINI_MAX_TOKENS:-8192}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      NVIDIA_MODEL: ${NVIDIA_MODEL:-nvidia/llama-3.1-nemotron-70b-instruct}
+      NVIDIA_TEMPERATURE: ${NVIDIA_TEMPERATURE:-0.2}
+      NVIDIA_MAX_TOKENS: ${NVIDIA_MAX_TOKENS:-8192}
+      NVIDIA_FALLBACK_ENABLED: ${NVIDIA_FALLBACK_ENABLED:-true}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen2.5-coder:7b}
+      OLLAMA_TEMPERATURE: ${OLLAMA_TEMPERATURE:-0.2}
+      OLLAMA_MAX_TOKENS: ${OLLAMA_MAX_TOKENS:-8192}
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-16384}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?GITHUB_TOKEN must be set}
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:8080}
+      CALLBACK_ALLOWED_HOSTS: backend-api,localhost,127.0.0.1
+      OSA_REPOS_DIR: /workspaces
+      DOCKER_HOST: tcp://docker-socket-proxy:2375
+      SANDBOX_MODE: docker
+      SANDBOX_PYTHON_IMAGE: ${SANDBOX_PYTHON_IMAGE:-osa-sandbox-python:3.11}
+      SANDBOX_NODE_IMAGE: ${SANDBOX_NODE_IMAGE:-osa-sandbox-node:20}
+      SANDBOX_TIMEOUT_SECONDS: ${SANDBOX_TIMEOUT_SECONDS:-30}
+      SANDBOX_MEM_LIMIT: ${SANDBOX_MEM_LIMIT:-512m}
+      SANDBOX_CPUS: ${SANDBOX_CPUS:-1.0}
+    volumes:
+      - osa_agent_workspaces:/workspaces
+    networks:
+      - osa_internal
+
+  backend-api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      agent:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 5000
+      TRUST_PROXY: "true"
+      MONGO_URL: mongodb://mongodb:27017/osa
+      REDIS_URL: redis://redis:6379
+      USE_QUEUE: "true"
+      EMBEDDED_WORKER: "false"
+      BACKEND_URL: http://backend-api:5000
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:8080}
+      API_KEY: ${API_KEY:?API_KEY must be set}
+      AGENT_API_URL: http://agent:8000
+      AGENT_API_KEY: ${AGENT_API_KEY:?AGENT_API_KEY must be set}
+      AGENT_CALLBACK_TOKEN: ${AGENT_CALLBACK_TOKEN:?AGENT_CALLBACK_TOKEN must be set}
+      AGENT_TIMEOUT_MS: ${AGENT_TIMEOUT_MS:-900000}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?GITHUB_TOKEN must be set}
+      GIT_AUTHOR_NAME: ${GIT_AUTHOR_NAME:-OSA Agent}
+      GIT_AUTHOR_EMAIL: ${GIT_AUTHOR_EMAIL:-osa-agent@users.noreply.github.com}
+      OSA_REPOS_DIR: /workspaces
+      RATE_LIMIT_MAX_READS: ${RATE_LIMIT_MAX_READS:-120}
+      RATE_LIMIT_MAX_MUTATIONS: ${RATE_LIMIT_MAX_MUTATIONS:-15}
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
+      REQUIRE_USER_AUTH: ${REQUIRE_USER_AUTH:-}
+      AUTH_ALLOWED_EMAIL_DOMAINS: ${AUTH_ALLOWED_EMAIL_DOMAINS:-gmail.com}
+      AUTH_EMAIL_REDIRECT_TO: ${AUTH_EMAIL_REDIRECT_TO:-}
+    networks:
+      - osa_internal
+
+  backend-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["node", "worker.js"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'worker.js' >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      agent:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      MONGO_URL: mongodb://mongodb:27017/osa
+      REDIS_URL: redis://redis:6379
+      USE_QUEUE: "true"
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+      BACKEND_URL: http://backend-api:5000
+      API_KEY: ${API_KEY:?API_KEY must be set}
+      AGENT_API_URL: http://agent:8000
+      AGENT_API_KEY: ${AGENT_API_KEY:?AGENT_API_KEY must be set}
+      AGENT_CALLBACK_TOKEN: ${AGENT_CALLBACK_TOKEN:?AGENT_CALLBACK_TOKEN must be set}
+      AGENT_TIMEOUT_MS: ${AGENT_TIMEOUT_MS:-900000}
+      GITHUB_TOKEN: ${GITHUB_TOKEN:?GITHUB_TOKEN must be set}
+      GIT_AUTHOR_NAME: ${GIT_AUTHOR_NAME:-OSA Agent}
+      GIT_AUTHOR_EMAIL: ${GIT_AUTHOR_EMAIL:-osa-agent@users.noreply.github.com}
+      OSA_REPOS_DIR: /workspaces
+    networks:
+      - osa_internal
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_API_URL: /api
+        VITE_SOCKET_URL: /
+        VITE_API_KEY: ${API_KEY:?API_KEY must be set}
+    restart: unless-stopped
+    depends_on:
+      backend-api:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-8080}:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    networks:
+      - osa_internal
+
+volumes:
+  osa_mongo_data:
+  osa_redis_data:
+  osa_agent_workspaces:
+
+networks:
+  osa_internal:
+    driver: bridge

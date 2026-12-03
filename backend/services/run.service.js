@@ -2,7 +2,7 @@
 
 const mongoose = require("mongoose");
 const Run = require("../models/run_schema");
-const runProcessor = require("./runProcessor");
+const runQueue = require("../queues/runQueue");
 const githubService = require("./github.service");
 const agentService = require("./agent.service");
 const { emitRunUpdate, emitRunEvent } = require("./socket.service");
@@ -35,10 +35,16 @@ async function findRunOrThrow(id) {
     return run;
 }
 
+function assertRunAccess(run, user) {
+    if (user?.id && run?.userId && run.userId !== user.id) {
+        throw new ServiceError("You do not have permission to access this run.", 403);
+    }
+}
+
 /**
  * Creates and queues a new run for a GitHub issue.
  */
-async function createRunService({ repoUrl, issueNumber, io }) {
+async function createRunService({ repoUrl, issueNumber, io, user = null }) {
     if (!repoUrl || !issueNumber) {
         throw new ServiceError("repoUrl and issueNumber are required.", 400);
     }
@@ -57,6 +63,7 @@ async function createRunService({ repoUrl, issueNumber, io }) {
     const githubIssue = await githubService.getIssueDetails(repoUrl, parsedIssue);
 
     const run = await Run.create({
+        ...(user?.id ? { userId: user.id, userEmail: user.email } : {}),
         repository: { url: repoUrl },
         issue: {
             number: parsedIssue,
@@ -68,7 +75,7 @@ async function createRunService({ repoUrl, issueNumber, io }) {
         status: RUN_STATUS.QUEUED,
     });
 
-    runProcessor.processRun(io, run._id, {
+    await runQueue.dispatchRun(io, run._id, {
         repo_url: repoUrl,
         issue_number: parsedIssue,
         issue_title: githubIssue.title,
@@ -81,62 +88,42 @@ async function createRunService({ repoUrl, issueNumber, io }) {
 }
 
 /**
- * Retrieves all runs, sorted latest first.
+ * Retrieves all runs (scoped to authenticated user when present), sorted latest first.
  */
-async function getRunsService() {
-    const runs = await Run.find().sort({ createdAt: -1 }).lean();
+async function getRunsService(user = null) {
+    const filter = user?.id ? { userId: user.id } : {};
+    const runs = await Run.find(filter).sort({ createdAt: -1 }).lean();
     return { count: runs.length, runs };
 }
 
 /**
  * Retrieves a single run by ID.
  */
-async function getRunByIdService(id) {
+async function getRunByIdService(id, user = null) {
     const run = await findRunOrThrow(id);
+    assertRunAccess(run, user);
     return { run };
 }
 
 /**
  * Deletes a run by ID.
  */
-async function deleteRunService(id) {
+async function deleteRunService(id, user = null) {
     const run = await findRunOrThrow(id);
+    assertRunAccess(run, user);
     await run.deleteOne();
     return { message: "Run deleted successfully." };
 }
 
 /**
- * Approves a run, calls agent to draft PR, and opens GitHub pull request.
+ * Approves a run atomically, calls agent to draft PR, and opens GitHub pull request.
  */
-async function approveRunService(id, { reviewNotes, feedback, asDraft = true } = {}, io) {
-    const run = await findRunOrThrow(id);
-
-    if (run.status === RUN_STATUS.COMPLETED) {
-        return {
-            alreadyCompleted: true,
-            message: "Run already approved and completed.",
-            pullRequest: run.pullRequest,
-        };
-    }
-
-    if (run.status !== RUN_STATUS.AWAITING_APPROVAL) {
-        throw new ServiceError("Run is not awaiting approval.", 400);
-    }
-
-    const diff = run.result?.proposed_patch?.diff;
-    if (!diff) {
-        throw new ServiceError("No approved patch is available.", 400);
+async function approveRunService(id, { reviewNotes, feedback, asDraft = true } = {}, io, user = null) {
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+        throw new ServiceError("Invalid run id.", 404);
     }
 
     const reviewerComments = (reviewNotes || feedback || "").trim();
-
-    run.status = RUN_STATUS.PUBLISHING;
-    run.reviews.push({
-        action: REVIEW_ACTION.APPROVED,
-        feedback: reviewerComments || undefined,
-        timestamp: new Date(),
-    });
-
     const startDraftEvent = {
         node: "draft_pr",
         status: "running",
@@ -144,9 +131,55 @@ async function approveRunService(id, { reviewNotes, feedback, asDraft = true } =
         details: { reviewerComments: reviewerComments || "Approved without extra notes" },
         timestamp: new Date().toISOString(),
     };
-    run.executionTrace = run.executionTrace || [];
-    run.executionTrace.push(startDraftEvent);
-    await run.save();
+
+    const ownershipFilter = user?.id
+        ? { $or: [{ userId: user.id }, { userId: { $exists: false } }, { userId: null }] }
+        : {};
+
+    const run = await Run.findOneAndUpdate(
+        {
+            _id: id,
+            status: RUN_STATUS.AWAITING_APPROVAL,
+            "result.proposed_patch.diff": { $exists: true, $nin: ["", null] },
+            ...ownershipFilter,
+        },
+        {
+            $set: { status: RUN_STATUS.PUBLISHING },
+            $push: {
+                reviews: {
+                    action: REVIEW_ACTION.APPROVED,
+                    feedback: reviewerComments || undefined,
+                    timestamp: new Date(),
+                },
+                executionTrace: startDraftEvent,
+            },
+        },
+        { new: true }
+    );
+
+    if (!run) {
+        const current = await Run.findById(id);
+        if (!current) {
+            throw new ServiceError("Run not found.", 404);
+        }
+        assertRunAccess(current, user);
+        if (current.status === RUN_STATUS.COMPLETED) {
+            return {
+                alreadyCompleted: true,
+                message: "Run already approved and completed.",
+                pullRequest: current.pullRequest,
+            };
+        }
+        if (current.status === RUN_STATUS.PUBLISHING) {
+            throw new ServiceError("Run approval is already in progress.", 409);
+        }
+        if (current.status !== RUN_STATUS.AWAITING_APPROVAL) {
+            throw new ServiceError("Run is not awaiting approval.", 400);
+        }
+        throw new ServiceError("No approved patch is available.", 400);
+    }
+
+    const diff = run.result?.proposed_patch?.diff;
 
     emitRunEvent(io, run._id, startDraftEvent, run.executionTrace);
     emitRunUpdate(io, run._id, RUN_STATUS.PUBLISHING);
@@ -189,13 +222,23 @@ async function approveRunService(id, { reviewNotes, feedback, asDraft = true } =
             timestamp: new Date().toISOString(),
         };
 
-        run.executionTrace.push(successDraftEvent);
-        run.status = RUN_STATUS.COMPLETED;
-        run.pullRequest = pullRequest;
-        run.completedAt = new Date();
-        await run.save();
+        const completedRun = await Run.findOneAndUpdate(
+            { _id: run._id, status: RUN_STATUS.PUBLISHING },
+            {
+                $set: {
+                    status: RUN_STATUS.COMPLETED,
+                    pullRequest,
+                    completedAt: new Date(),
+                    result: run.result,
+                    error: undefined,
+                },
+                $push: { executionTrace: successDraftEvent },
+            },
+            { new: true }
+        );
 
-        emitRunEvent(io, run._id, successDraftEvent, run.executionTrace);
+        const finalTrace = completedRun?.executionTrace || [...(run.executionTrace || []), successDraftEvent];
+        emitRunEvent(io, run._id, successDraftEvent, finalTrace);
         emitRunUpdate(io, run._id, RUN_STATUS.COMPLETED);
 
         return {
@@ -203,22 +246,26 @@ async function approveRunService(id, { reviewNotes, feedback, asDraft = true } =
             pullRequest,
         };
     } catch (error) {
-        // Rollback state if GitHub PR publishing failed
+        // Rollback state atomically if GitHub PR publishing failed
         try {
-            const rollbackRun = await Run.findById(id);
-            if (rollbackRun && rollbackRun.status === RUN_STATUS.PUBLISHING) {
-                rollbackRun.status = RUN_STATUS.AWAITING_APPROVAL;
-                rollbackRun.error = error.message;
-                const failedEvent = {
-                    node: "draft_pr",
-                    status: "failed",
-                    message: `PR creation failed: ${error.message}`,
-                    timestamp: new Date().toISOString(),
-                };
-                rollbackRun.executionTrace = rollbackRun.executionTrace || [];
-                rollbackRun.executionTrace.push(failedEvent);
-                await rollbackRun.save();
-
+            const failedEvent = {
+                node: "draft_pr",
+                status: "failed",
+                message: `PR creation failed: ${error.message}`,
+                timestamp: new Date().toISOString(),
+            };
+            const rollbackRun = await Run.findOneAndUpdate(
+                { _id: id, status: RUN_STATUS.PUBLISHING },
+                {
+                    $set: {
+                        status: RUN_STATUS.AWAITING_APPROVAL,
+                        error: error.message,
+                    },
+                    $push: { executionTrace: failedEvent },
+                },
+                { new: true }
+            );
+            if (rollbackRun) {
                 emitRunEvent(io, rollbackRun._id, failedEvent, rollbackRun.executionTrace);
                 emitRunUpdate(io, rollbackRun._id, RUN_STATUS.AWAITING_APPROVAL);
             }
@@ -231,25 +278,41 @@ async function approveRunService(id, { reviewNotes, feedback, asDraft = true } =
 }
 
 /**
- * Rejects a run awaiting human review.
+ * Rejects a run awaiting human review atomically.
  */
-async function rejectRunService(id, io) {
-    const run = await findRunOrThrow(id);
-
-    if (run.status === RUN_STATUS.REJECTED) {
-        return {
-            alreadyRejected: true,
-            message: "Run already rejected.",
-        };
+async function rejectRunService(id, io, user = null) {
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+        throw new ServiceError("Invalid run id.", 404);
     }
 
-    if (run.status !== RUN_STATUS.AWAITING_APPROVAL) {
+    const ownershipFilter = user?.id
+        ? { $or: [{ userId: user.id }, { userId: { $exists: false } }, { userId: null }] }
+        : {};
+
+    const run = await Run.findOneAndUpdate(
+        { _id: id, status: RUN_STATUS.AWAITING_APPROVAL, ...ownershipFilter },
+        {
+            $set: { status: RUN_STATUS.REJECTED },
+            $push: { reviews: { action: REVIEW_ACTION.REJECTED, timestamp: new Date() } },
+        },
+        { new: true }
+    );
+
+    if (!run) {
+        const current = await Run.findById(id);
+        if (!current) {
+            throw new ServiceError("Run not found.", 404);
+        }
+        assertRunAccess(current, user);
+        assertRunAccess(current, user);
+        if (current.status === RUN_STATUS.REJECTED) {
+            return {
+                alreadyRejected: true,
+                message: "Run already rejected.",
+            };
+        }
         throw new ServiceError("Run is not awaiting approval.", 400);
     }
-
-    run.status = RUN_STATUS.REJECTED;
-    run.reviews.push({ action: REVIEW_ACTION.REJECTED, timestamp: new Date() });
-    await run.save();
 
     emitRunUpdate(io, run._id, run.status);
 
@@ -257,35 +320,55 @@ async function rejectRunService(id, io) {
 }
 
 /**
- * Retries an awaiting run with reviewer instructions.
+ * Retries an awaiting run atomically with reviewer instructions.
  */
-async function retryRunService(id, { feedback } = {}, io) {
+async function retryRunService(id, { feedback } = {}, io, user = null) {
     if (!feedback || typeof feedback !== "string" || !feedback.trim()) {
         throw new ServiceError("Feedback is required.", 400);
     }
 
-    const run = await findRunOrThrow(id);
+    if (!id || !mongoose.Types.ObjectId.isValid(id)) {
+        throw new ServiceError("Invalid run id.", 404);
+    }
 
-    if (run.status !== RUN_STATUS.AWAITING_APPROVAL) {
+    const trimmedFeedback = feedback.trim();
+    const ownershipFilter = user?.id
+        ? { $or: [{ userId: user.id }, { userId: { $exists: false } }, { userId: null }] }
+        : {};
+
+    const run = await Run.findOneAndUpdate(
+        { _id: id, status: RUN_STATUS.AWAITING_APPROVAL, ...ownershipFilter },
+        {
+            $set: { status: RUN_STATUS.QUEUED },
+            $push: {
+                reviews: {
+                    action: REVIEW_ACTION.RETRY,
+                    feedback: trimmedFeedback,
+                    timestamp: new Date(),
+                },
+            },
+        },
+        { new: true }
+    );
+
+    if (!run) {
+        const current = await Run.findById(id);
+        if (!current) {
+            throw new ServiceError("Run not found.", 404);
+        }
+        assertRunAccess(current, user);
+        assertRunAccess(current, user);
         throw new ServiceError("Run is not awaiting approval.", 400);
     }
 
-    run.reviews.push({
-        action: REVIEW_ACTION.RETRY,
-        feedback: feedback.trim(),
-        timestamp: new Date(),
-    });
-    run.status = RUN_STATUS.RUNNING;
-    await run.save();
-
     emitRunUpdate(io, run._id, run.status);
 
-    runProcessor.processRun(io, run._id, {
+    await runQueue.dispatchRun(io, run._id, {
         repo_url: run.repository.url,
         issue_number: run.issue.number,
         issue_title: run.issue.title,
         issue_body: run.issue?.body || "",
-        feedback: feedback.trim(),
+        feedback: trimmedFeedback,
         previous_result: run.result,
         retry: true,
     });
@@ -293,31 +376,56 @@ async function retryRunService(id, { feedback } = {}, io) {
     return { message: "Run retried successfully." };
 }
 
+// Per-run async mutex to serialize concurrent trace callback writes
+const runEventLocks = new Map();
+
+function withRunEventLock(runId, fn) {
+    const key = String(runId);
+    const prev = runEventLocks.get(key) || Promise.resolve();
+    const next = prev.then(fn, fn).finally(() => {
+        if (runEventLocks.get(key) === next) {
+            runEventLocks.delete(key);
+        }
+    });
+    runEventLocks.set(key, next);
+    return next;
+}
+
 /**
- * Appends or updates a live execution trace event.
+ * Appends or updates a live execution trace event safely under concurrent callbacks.
  */
 async function appendRunEventService(id, { event }, io) {
     if (!event) {
         throw new ServiceError("Event data is required.", 400);
     }
 
-    const current = await findRunOrThrow(id);
-    const trace = current.executionTrace || [];
-    const lastIdx = trace.length - 1;
+    return withRunEventLock(id, async () => {
+        const current = await findRunOrThrow(id);
+        const trace = current.executionTrace || [];
 
-    // In-place update if previous event is for the same node and was still running
-    if (lastIdx >= 0 && trace[lastIdx].node === event.node && trace[lastIdx].status === "running") {
-        current.executionTrace[lastIdx] = event;
-    } else {
-        current.executionTrace.push(event);
-    }
+        // Update matching running node in-place (even if another node logged concurrently)
+        let matchIdx = -1;
+        for (let i = trace.length - 1; i >= 0; i -= 1) {
+            if (trace[i]?.node === event.node && trace[i]?.status === "running") {
+                matchIdx = i;
+                break;
+            }
+        }
 
-    const run = await current.save();
+        if (matchIdx >= 0 && event.status !== "running") {
+            current.executionTrace[matchIdx] = event;
+            current.markModified("executionTrace");
+        } else {
+            current.executionTrace.push(event);
+        }
 
-    emitRunEvent(io, run._id, event, run.executionTrace);
-    emitRunUpdate(io, run._id, run.status);
+        const run = await current.save();
 
-    return { message: "Event appended successfully." };
+        emitRunEvent(io, run._id, event, run.executionTrace);
+        emitRunUpdate(io, run._id, run.status);
+
+        return { message: "Event appended successfully." };
+    });
 }
 
 module.exports = {

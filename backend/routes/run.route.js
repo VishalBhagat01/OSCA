@@ -1,14 +1,36 @@
+"use strict";
+
 const express = require("express");
-const { createRun, getRuns, getRun, deleteRun, approveRun, rejectRun, retryRun, appendRunEvent } = require("../controllers/run.controller");
-const router = express.Router();
+const {
+    createRun,
+    getRuns,
+    getRun,
+    deleteRun,
+    approveRun,
+    rejectRun,
+    retryRun,
+    appendRunEvent,
+} = require("../controllers/run.controller");
 
-router.post("/", createRun);
-router.get("/", getRuns);
-router.get("/:id", getRun);
-router.delete("/:id", deleteRun);
-router.post("/:id/approve", approveRun);
-router.post("/:id/retry", retryRun);
-router.post("/:id/reject", rejectRun);
-router.post("/:id/events", appendRunEvent);
+function createRunRouter({ readLimiter, mutationLimiter } = {}) {
+    const router = express.Router();
+    const passThrough = (_req, _res, next) => next();
+    const readGuard = readLimiter || passThrough;
+    const mutationGuard = mutationLimiter || passThrough;
 
-module.exports = router;
+    router.post("/", mutationGuard, createRun);
+    router.get("/", readGuard, getRuns);
+    router.get("/:id", readGuard, getRun);
+    router.delete("/:id", mutationGuard, deleteRun);
+    router.post("/:id/approve", mutationGuard, approveRun);
+    router.post("/:id/retry", mutationGuard, retryRun);
+    router.post("/:id/reject", mutationGuard, rejectRun);
+    // Internal agent callback route authenticated by x-agent-callback-token
+    router.post("/:id/events", appendRunEvent);
+
+    return router;
+}
+
+const defaultRouter = createRunRouter();
+module.exports = defaultRouter;
+module.exports.createRunRouter = createRunRouter;

@@ -3,6 +3,12 @@ const { ALL_RUN_STATUSES, RUN_STATUS, ALL_REVIEW_ACTIONS } = require("../constan
 
 const RunSchema = new mongoose.Schema(
     {
+        userId: {
+            type: String,
+            index: true,
+        },
+        userEmail: String,
+
         repository: {
             url: String,
         },

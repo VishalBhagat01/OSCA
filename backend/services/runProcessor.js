@@ -6,11 +6,12 @@ const { runAgent } = require("./agent.service");
 const { emitRunUpdate } = require("./socket.service");
 const { RUN_STATUS } = require("../constants/run.constants");
 
-async function processRun(io, runId, payload) {
+async function processRun(io, runId, payload, { isFinalAttempt = true, throwOnError = false } = {}) {
     try {
         await Run.findByIdAndUpdate(runId, {
             status: RUN_STATUS.RUNNING,
             startedAt: new Date(),
+            $unset: { error: "" },
         });
 
         emitRunUpdate(io, runId, RUN_STATUS.RUNNING);
@@ -19,6 +20,7 @@ async function processRun(io, runId, payload) {
 
         const result = await runAgent({
             ...payload,
+            run_id: runId.toString(),
             callback_url: callbackUrl,
             callback_token: config.agent.callbackToken,
         });
@@ -29,12 +31,17 @@ async function processRun(io, runId, payload) {
             ? undefined
             : result?.proposed_patch?.reason || "Run did not satisfy acceptance criteria.";
 
-        // Fetch live trace and merge with agent result in a single DB update
+        // Prefer authoritative ordered LangGraph trace merged with early workspace/scanner events
         const currentRun = await Run.findById(runId).lean();
+        const liveTrace = currentRun?.executionTrace || [];
+        const agentTrace = result?.execution_trace || [];
+        const earlyEvents = liveTrace.filter(
+            (ev) => ev?.node === "workspace" || ev?.node === "codebase_scanner"
+        );
         const finalTrace =
-            currentRun?.executionTrace?.length > 0
-                ? currentRun.executionTrace
-                : result?.execution_trace || [];
+            agentTrace.length > 0
+                ? [...earlyEvents, ...agentTrace]
+                : liveTrace;
 
         await Run.findByIdAndUpdate(runId, {
             status,
@@ -48,13 +55,19 @@ async function processRun(io, runId, payload) {
     } catch (err) {
         console.error(`[processRun] Failed for run ${runId}:`, err.message);
 
-        await Run.findByIdAndUpdate(runId, {
-            status: RUN_STATUS.FAILED,
-            completedAt: new Date(),
-            error: err.message,
-        });
+        if (isFinalAttempt) {
+            await Run.findByIdAndUpdate(runId, {
+                status: RUN_STATUS.FAILED,
+                completedAt: new Date(),
+                error: err.message,
+            });
 
-        emitRunUpdate(io, runId, RUN_STATUS.FAILED);
+            emitRunUpdate(io, runId, RUN_STATUS.FAILED);
+        }
+
+        if (throwOnError) {
+            throw err;
+        }
     }
 }
 

@@ -18,7 +18,12 @@ exports.createRun = async (req, res) => {
     try {
         const io = getIO(req);
         const { repoUrl, issueNumber } = req.body || {};
-        const result = await runService.createRunService({ repoUrl, issueNumber, io });
+        const result = await runService.createRunService({
+            repoUrl,
+            issueNumber,
+            io,
+            user: req.user || null,
+        });
 
         return res.status(202).json({
             success: true,
@@ -30,9 +35,9 @@ exports.createRun = async (req, res) => {
     }
 };
 
-exports.getRuns = async (_req, res) => {
+exports.getRuns = async (req, res) => {
     try {
-        const result = await runService.getRunsService();
+        const result = await runService.getRunsService(req.user || null);
         return res.status(200).json({
             success: true,
             count: result.count,
@@ -45,7 +50,7 @@ exports.getRuns = async (_req, res) => {
 
 exports.getRun = async (req, res) => {
     try {
-        const result = await runService.getRunByIdService(req.params.id);
+        const result = await runService.getRunByIdService(req.params.id, req.user || null);
         return res.status(200).json({
             success: true,
             run: result.run,
@@ -57,7 +62,7 @@ exports.getRun = async (req, res) => {
 
 exports.deleteRun = async (req, res) => {
     try {
-        const result = await runService.deleteRunService(req.params.id);
+        const result = await runService.deleteRunService(req.params.id, req.user || null);
         return res.status(200).json({
             success: true,
             message: result.message,
@@ -70,7 +75,7 @@ exports.deleteRun = async (req, res) => {
 exports.approveRun = async (req, res) => {
     try {
         const io = getIO(req);
-        const result = await runService.approveRunService(req.params.id, req.body, io);
+        const result = await runService.approveRunService(req.params.id, req.body, io, req.user || null);
         return res.status(200).json({
             success: true,
             message: result.message,
@@ -84,7 +89,7 @@ exports.approveRun = async (req, res) => {
 exports.rejectRun = async (req, res) => {
     try {
         const io = getIO(req);
-        const result = await runService.rejectRunService(req.params.id, io);
+        const result = await runService.rejectRunService(req.params.id, io, req.user || null);
         return res.status(200).json({
             success: true,
             message: result.message,
@@ -97,7 +102,7 @@ exports.rejectRun = async (req, res) => {
 exports.retryRun = async (req, res) => {
     try {
         const io = getIO(req);
-        const result = await runService.retryRunService(req.params.id, req.body, io);
+        const result = await runService.retryRunService(req.params.id, req.body, io, req.user || null);
         return res.status(200).json({
             success: true,
             message: result.message,

@@ -1,7 +1,8 @@
 import { useState } from "react";
-import { Link, NavLink } from "react-router-dom";
-import { Menu, X, ArrowUpRight } from "lucide-react";
+import { Link, NavLink, useNavigate } from "react-router-dom";
+import { Menu, X, ArrowUpRight, LogOut } from "lucide-react";
 import Sigil from "./Sigil";
+import { useAuth } from "../context/useAuth";
 
 const REPO_URL = "https://github.com/VishalBhagat01/OSCA";
 
@@ -19,6 +20,14 @@ const linkClass = ({ isActive }) =>
 
 export const Navbar = () => {
   const [open, setOpen] = useState(false);
+  const { authEnabled, user, signOut } = useAuth();
+  const navigate = useNavigate();
+
+  const handleLogout = async () => {
+    await signOut();
+    setOpen(false);
+    navigate("/login");
+  };
 
   return (
     <header className="sticky top-0 z-40 border-b border-rule bg-ink/80 backdrop-blur-xl">
@@ -60,6 +69,25 @@ export const Navbar = () => {
             <span className="h-1.5 w-1.5 rounded-full bg-verdigris" />
             <span className="eyebrow">Engine ready</span>
           </span>
+          {authEnabled && user && (
+            <div className="flex items-center gap-3 border-l border-rule pl-6">
+              <span
+                className="max-w-[160px] truncate font-mono text-[11px] text-bone-3"
+                title={user.email}
+              >
+                {user.email}
+              </span>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-rule-strong px-2.5 py-1 text-[11px] font-medium text-bone-3 transition hover:border-madder/40 hover:text-madder"
+                title="Sign out"
+              >
+                <LogOut className="h-3 w-3" />
+                <span>Sign out</span>
+              </button>
+            </div>
+          )}
         </div>
 
         <button
@@ -99,6 +127,21 @@ export const Navbar = () => {
             >
               Source
             </a>
+            {authEnabled && user && (
+              <div className="mt-2 flex items-center justify-between border-t border-rule pt-3">
+                <span className="max-w-[200px] truncate font-mono text-xs text-bone-3">
+                  {user.email}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-madder"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  <span>Sign out</span>
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -33,7 +33,19 @@ const HumanReviewCard = ({ run, onApprove, onReject, onRetry, loading = false })
         bodyClassName="p-6 space-y-6"
       >
         <label className="block">
-          <span className="eyebrow">Feedback for another pass (optional)</span>
+          <span className="eyebrow">Approval review notes (optional, included in Draft PR)</span>
+          <textarea
+            rows={2}
+            value={reviewNotes}
+            onChange={(e) => setReviewNotes(e.target.value)}
+            placeholder="Optional sign-off notes for the Pull Request description..."
+            className="field-box mt-2 w-full resize-none"
+            disabled={loading}
+          />
+        </label>
+
+        <label className="block">
+          <span className="eyebrow">Feedback for another pass (required to retry)</span>
           <div className="mt-2 flex gap-2">
             <input
               type="text"

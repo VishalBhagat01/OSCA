@@ -10,7 +10,10 @@ const Block = ({ label, children }) => (
 const PlannerCard = ({ analysis }) => {
   if (!analysis || Object.keys(analysis).length === 0) return null;
 
-  const { root_cause, approach, affected_files, plan_steps, complexity } = analysis;
+  const { root_cause, approach, complexity } = analysis;
+  const affectedFiles = analysis.affected_files || analysis.affectedFiles || [];
+  const planSteps = analysis.plan_steps || analysis.planSteps || [];
+  const testPlan = analysis.test_plan || analysis.testPlan || [];
 
   return (
     <Panel
@@ -31,10 +34,10 @@ const PlannerCard = ({ analysis }) => {
             <p className="text-[15px] leading-relaxed text-bone-2">{approach}</p>
           </Block>
         )}
-        {affected_files?.length > 0 && (
+        {affectedFiles.length > 0 && (
           <Block label="Files">
             <ul className="flex flex-wrap gap-2">
-              {affected_files.map((file, i) => (
+              {affectedFiles.map((file, i) => (
                 <li key={i} className="rounded-md border border-rule-strong px-2.5 py-1 font-mono text-[12px] text-bone-2">
                   {file}
                 </li>
@@ -42,16 +45,27 @@ const PlannerCard = ({ analysis }) => {
             </ul>
           </Block>
         )}
-        {plan_steps?.length > 0 && (
+        {planSteps.length > 0 && (
           <Block label="Steps">
             <ol className="space-y-3">
-              {plan_steps.map((step, i) => (
+              {planSteps.map((step, i) => (
                 <li key={i} className="grid grid-cols-[2rem_1fr] text-[14px] leading-relaxed text-bone-2">
                   <span className="font-mono text-[12px] text-ember tabular-nums">{String(i + 1).padStart(2, "0")}</span>
                   <span>{typeof step === "string" ? step : step.description || JSON.stringify(step)}</span>
                 </li>
               ))}
             </ol>
+          </Block>
+        )}
+        {testPlan.length > 0 && (
+          <Block label="Test plan">
+            <ul className="space-y-2 list-disc pl-4 marker:text-ember">
+              {testPlan.map((step, i) => (
+                <li key={i} className="text-[14px] leading-relaxed text-bone-2">
+                  {typeof step === "string" ? step : JSON.stringify(step)}
+                </li>
+              ))}
+            </ul>
           </Block>
         )}
       </div>

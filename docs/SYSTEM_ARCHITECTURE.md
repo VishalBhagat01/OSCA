@@ -2,107 +2,63 @@
 
 ## 1. Overview
 
-OSA/Sentra AI is a three-tier application for converting a GitHub issue into an automated, human-reviewed pull request:
+Sentra AI (OSA) is a containerized, multi-tier system that converts a GitHub issue into a tested, human-reviewed Draft Pull Request:
 
-1. **React dashboard** - creates and monitors runs and provides approve, retry, reject, and delete actions.
-2. **Node.js orchestration service** - stores run state, calls GitHub and the Python agent, and publishes real-time events.
-3. **Python LangGraph agent** - clones the target repository, selects relevant files, plans a fix, generates and validates a patch, runs tests, and prepares PR metadata.
+1. **React 19 Dashboard (`frontend`)** — served by Nginx, proxies `/api/*` and `/socket.io/*` dynamically (`resolver 127.0.0.11`) to `backend-api`, and provides HITL review controls.
+2. **Node.js Control Plane (`backend-api`)** — Express 5 + Socket.IO server enforcing fail-closed `x-api-key` and Supabase verified-Gmail Bearer JWT auth, Redis-backed rate limiting, atomic Mongoose run transitions, and startup orphan recovery.
+3. **Node.js Queue Worker (`backend-worker`)** — BullMQ worker consuming `osa-runs` jobs from Redis concurrently (`WORKER_CONCURRENCY`), invoking the Python agent, updating MongoDB, and broadcasting status updates via Redis pub/sub.
+4. **Python LangGraph Agent (`agent`)** — FastAPI + LangGraph service that isolates each run in a per-run clone (`/workspaces/<runId>`), plans fixes with AST skeletons, applies deterministic structured edits, and executes repository tests inside throwaway Docker sandboxes.
+5. **Infrastructure Services** — MongoDB 7, Redis 7, `tecnativa/docker-socket-proxy` (containers/images/post only), and minimal non-root sandbox images (`osa-sandbox-python:3.11`, `osa-sandbox-node:20`).
 
 ```mermaid
-flowchart LR
-    U[Operator] --> F[React 19 / Vite]
-    F -->|REST| B[Express / Socket.IO]
-    B -->|MongoDB| DB[(MongoDB)]
-    B -->|GitHub REST| GH[GitHub API]
-    B -->|HTTP x-api-key| A[FastAPI Agent]
-    A -->|LangGraph| G[Repair Pipeline]
-    G -->|Git| R[Cloned Target Repository]
-    G -->|Provider API| L[Gemini / Ollama / NVIDIA]
+flowchart TB
+    U["Operator Browser"] -->|HTTP / WebSocket| FE["Frontend (Nginx + React 19)"]
+    FE -->|"/api/* & /socket.io/*"| API["Backend API (Express 5 + Socket.IO)"]
+
+    API <-->|"Atomic State & History"| DB[("MongoDB 7")]
+    API -->|"Enqueue Runs / Retries"| REDIS[("Redis 7 + BullMQ")]
+    REDIS -->|"Consume Jobs"| WRK["Backend Worker"]
+    WRK -->|"Redis Pub/Sub"| API
+
+    WRK -->|"Fetch Issues & Open Draft PR"| GH["GitHub REST API"]
+    WRK -->|"POST /analyze-issue (x-api-key)"| AG["Agent Service (FastAPI + LangGraph)"]
+    AG -->|"Ordered Callbacks"| API
+
+    AG -->|"Per-Run Clone (/workspaces/runId)"| WS[("Workspace Volume")]
+    AG -->|"Container Lifecycle Only"| DSP["Docker Socket Proxy"]
+    DSP -->|"put_archive + run --rm"| SBX["Throwaway Test Sandbox (--network=none, no secrets)"]
+    AG -->|"LLM Calls"| LLM["Gemini / NVIDIA Fallback / Ollama"]
 ```
 
 ## 2. Runtime Components
 
-### React frontend
+### Frontend (`frontend/`)
+- Routes declared in `frontend/src/App.jsx`: `/` (create run), `/history` (run list & stats), `/runs/:id` (live trace, patch diff, planner analysis, test results, HITL controls), `/login` (`AuthPage` Gmail signup/OTP/sign-in), and `/auth/callback` (`AuthCallback` email confirmation redirect).
+- `frontend/nginx.conf` serves static assets with `1y` immutable caching on `/assets/`, `Cache-Control: no-store, no-cache, must-revalidate` on `index.html`, and proxies `/api/` and `/socket.io/` using Docker's embedded DNS resolver (`127.0.0.11 valid=10s`).
 
-- Entry routing is declared in `frontend/src/App.jsx`.
-- `/` creates runs, `/history` lists runs, and `/runs/:id` displays details and HITL controls.
-- `frontend/src/services/runService.js` maps UI actions to backend REST endpoints.
-- `frontend/src/hooks/useRun.js` loads run state and performs silent refreshes.
-- `RunDetails.jsx` listens to `run:update` and `run:event` Socket.IO events and refreshes the run.
+### Backend API & Worker (`backend/`)
+- `backend/index.js` — validates required config, connects MongoDB & Redis, attaches Socket.IO + Redis pub/sub listener, reconciles orphaned runs, and starts Express.
+- `backend/worker.js` & `backend/workers/runWorker.js` — standalone BullMQ worker process (`osa-runs` queue).
+- `backend/services/auth.service.js`, `backend/controllers/auth.controller.js`, & `backend/routes/auth.route.js` — Supabase Auth integration enforcing configured Gmail domain checks (`AUTH_ALLOWED_EMAIL_DOMAINS`), email confirmation, OTP verification, and session refresh.
+- `backend/middleware/auth.js` — fail-closed constant-time `x-api-key`, `x-agent-callback-token`, and Supabase verified-Gmail Bearer JWT verification.
+- `backend/middleware/rateLimit.js` — Redis-backed `express-rate-limit` read and mutation limiters.
+- `backend/services/run.service.js` — atomic `Run.findOneAndUpdate` HITL transitions (`approve`, `reject`, `retry`) and serialized per-run callback trace updates.
+- `backend/services/github.service.js` — non-interactive `GIT_CONFIG_COUNT` HTTPS token auth, configured git commit identity, run-unique non-force branch push, automatic fork fallback (`resolvePushTarget`), and Draft PR creation.
+- `backend/services/runRecovery.js` — startup reconciliation of stranded `running` or `publishing` runs without active BullMQ jobs.
 
-### Node.js backend
+### Python Agent (`agent/`)
+- `agent/main.py` — FastAPI server with startup config validation, stale workspace pruning, and fail-closed `x-api-key` middleware.
+- `agent/services/context_service.py` — clones into isolated per-run workspaces (`run_id`), scans/ranks files, runs LangGraph, and cleans up the workspace in `finally`.
+- `agent/agents/nodes/patch_generator.py` & `agent/agents/utils/structured_edit.py` — concurrent structured `SearchReplaceEdit` generation with deterministic uniqueness and syntax checks.
+- `agent/agents/utils/docker_sandbox.py` — packages target repo into an isolated, network-disabled, zero-secret throwaway container via `put_archive`.
+- `agent/agents/utils/execution_trace.py` — single-dispatcher FIFO callback queue ensuring strict event ordering under concurrent runs.
 
-- `backend/index.js` creates the HTTP server, Socket.IO server, MongoDB connection, and graceful shutdown handlers.
-- `backend/app.js` configures Helmet, compression, CORS, JSON limits, API-key middleware, routes, and centralized error handling.
-- `backend/routes/run.route.js` exposes run CRUD and human-review endpoints.
-- `backend/controllers/run.controller.js` translates HTTP requests into service calls.
-- `backend/services/run.service.js` owns run lifecycle and HITL actions.
-- `backend/services/runProcessor.js` performs asynchronous agent invocation and status updates.
-- `backend/services/agent.service.js` invokes the Python FastAPI service.
-- `backend/services/github.service.js` fetches issues and creates branches, commits, pushes, and pull requests.
-- `backend/models/run_schema.js` persists run state and telemetry.
-
-### Python agent
-
-- `agent/main.py` exposes FastAPI endpoints and validates `x-api-key`.
-- `agent/services/context_service.py` orchestrates cloning, repository scanning, relevance ranking, and LangGraph execution.
-- `agent/agents/planner_graph.py` compiles the repair state machine.
-- `agent/agents/state.py` defines the shared `AgentState` data contract.
-- `agent/git_utils/` isolates target-repository operations and context extraction.
-- `agent/llm/` provides provider selection, clients, fallback, and caching.
-- `agent/prompts/` constructs planner and patch-generation prompts.
-
-## 3. Primary Execution Flow
-
-```mermaid
-sequenceDiagram
-    participant UI as React
-    participant API as Express
-    participant Git as GitHub
-    participant Agent as FastAPI/LangGraph
-    participant Repo as Target Repo
-
-    UI->>API: POST /api/runs
-    API->>Git: Fetch issue and comments
-    Git-->>API: Issue metadata
-    API->>DB: Create queued Run
-    API-->>UI: 202 runId
-    API->>Agent: POST /analyze-issue
-    Agent->>Repo: Clone/update repository
-    Agent->>Agent: Scan files and rank relevant sources
-    Agent->>Agent: Invoke LangGraph nodes
-    Agent-->>API: Analysis, patch, tests, trace
-    API->>DB: Store result / awaiting_approval
-    API-->>UI: Socket update
-    UI->>API: Approve
-    API->>Agent: POST /draft-pr
-    API->>Git: Clone, branch, apply, commit, push
-    API->>Git: Open draft pull request
-    API->>DB: Mark completed
-```
-
-## 4. Run State Model
-
-The MongoDB run status is a fixed enum:
+## 3. Run State Model
 
 `queued -> running -> awaiting_approval -> publishing -> completed`
 
-Failure and human-review branches are also supported:
-
-- `running -> failed`
+Failure, retry, and recovery paths:
+- `running -> failed` (pipeline exhaustion or crash recovery)
 - `awaiting_approval -> rejected`
-- `awaiting_approval -> running` for retry
-- `publishing -> awaiting_approval` when PR publishing rolls back
-
-A run stores repository metadata, issue data, reviews, timestamps, result, PR metadata, errors, and mixed execution trace events.
-
-## 5. Human-in-the-Loop Boundary
-
-No PR is opened automatically after patch synthesis. The backend requires the run to reach `awaiting_approval` and exposes:
-
-- **Approve** - optionally includes reviewer notes and requests a draft PR.
-- **Retry** - records feedback and restarts the LangGraph pipeline with the previous result.
-- **Reject** - records a rejection and stops the run.
-- **Delete** - removes the MongoDB run document.
-
-The PR is created as a draft unless the agent metadata or caller explicitly changes that option.
+- `awaiting_approval -> queued -> running` (human retry with feedback)
+- `publishing -> awaiting_approval` (atomic rollback on GitHub publish failure or startup recovery)

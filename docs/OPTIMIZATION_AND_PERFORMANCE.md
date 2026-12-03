@@ -100,15 +100,15 @@ LangChain's bounded in-memory cache can be enabled with `LLM_CACHE_ENABLED`.
 - no SQLite or disk-lock dependency;
 - useful for repeated prompts and stateless deployments, but not durable across restarts.
 
-### Provider singleton and sticky fallback
+### Per-context provider singleton and sticky fallback
 
-LLM instances are created lazily or at module initialization and reused:
+LLM instances are created lazily with thread-safe locking (`threading.Lock`) and reused:
 
 - Gemini singleton;
 - Ollama singleton;
 - NVIDIA singleton.
 
-Gemini quota/rate/availability failures can activate sticky fallback, routing subsequent pipeline calls to NVIDIA rather than repeatedly hitting Gemini.
+Gemini quota/rate/availability failures activate per-context sticky fallback (`contextvars.ContextVar`), routing subsequent calls in that run to NVIDIA without affecting concurrent runs.
 
 ### Provider pacing and backoff
 
@@ -123,11 +123,9 @@ Gemini calls include:
 - maximum 65-second backoff for quota errors;
 - maximum 20-second backoff for 503 errors.
 
-### Cloud API concurrency limit
+### Concurrent file patch generation
 
-Patch file generation uses one worker for Gemini and NVIDIA Nemotron. Ollama and unrecognized/local providers allow up to two workers.
-
-This prevents TPM/RPM bursts for cloud APIs.
+Patch file generation uses `ThreadPoolExecutor` (up to 3 workers, propagating `contextvars.copy_context()`) to synthesize structured edits concurrently across selected source and test files.
 
 ## 2. Test and Verification Optimizations
 
@@ -155,58 +153,46 @@ The acceptance node sends only the tail of stdout, because failures and assertio
 
 ## 3. Repository and Patch Optimizations
 
-### Repository reuse
+### Per-run isolated workspaces
 
-Python cloning updates existing repositories instead of always creating a fresh clone.
+Python cloning isolates runs into `/workspaces/<repo>-<hash>-<runId>` and cleans up ephemeral workspaces in `finally` (with stale workspace pruning on startup), preventing concurrent worker jobs from colliding.
 
 ### Workspace reset
 
-The patch generator and issue analyzer reset target repositories to `HEAD` after transient patch work.
+The patch generator resets the run's workspace to `HEAD` after transient patch work, preventing cross-attempt modifications.
 
-The `finally` cleanup guarantees repository cleanliness inside the target repository, preventing cross-attempt modifications.
+### Deterministic structured edits & Git diff transfer
 
-### Git diff-based patch transfer
-
-Full file contents are written transiently and the resulting unified diff is sent onward.
-
-This avoids transferring patch blocks from the model and provides a single backend-ready patch artifact.
+The model returns structured `SearchReplaceEdit` blocks instead of rewriting entire files or emitting raw unified diffs, cutting output token usage and eliminating truncation errors. Edits are verified deterministically for uniqueness and syntax (`ast.parse` / `json.loads`) before computing `git diff`.
 
 ### Patch stagnation guard
 
 If a later retry generates the same diff as the previous attempt, the pipeline marks it as stagnated and terminates retry progress.
 
-### Patch application fallback ladder
+### Deterministic patch application
 
-Patch application tries:
-
-1. native `git apply --whitespace=fix`;
-2. relaxed `git apply --recount --ignore-whitespace`;
-3. Aider-style SEARCH/REPLACE parsing;
-4. exact text replacement;
-5. whitespace-normalized matching;
-6. `difflib.SequenceMatcher` at a `0.82` threshold with variable window size.
-
-This reduces false failures caused by indentation drift or line-offset shifts.
+Patch application validates and applies diffs strictly with `git apply --check --whitespace=fix` (binary file write preserving exact line endings), with optional fuzzy fallback gated behind `OSA_ALLOW_FUZZY_PATCH=1`.
 
 ### Git command timeout
 
-Fuzzy patch Git operations use a 15-second subprocess timeout.
+Git patch commands use a 15-second subprocess timeout.
 
 ### PR branch and repository cleanup
 
-PR publication uses a dedicated temporary clone and removes it in `finally`, even after failures.
+PR publication uses a dedicated temporary clone, authenticates via `GIT_CONFIG_COUNT` HTTP headers, pushes non-force run-unique branches, and removes temporary clones in `finally`.
 
 ## 4. Network and Execution Optimizations
 
-### Fire-and-forget callback trace
+### Ordered non-blocking callback trace
 
 Execution callbacks use:
 
 - a shared `requests.Session` for TCP/HTTP connection reuse;
-- daemon threads;
-- a three-second callback timeout.
+- a single ordered FIFO dispatcher thread (`queue.Queue`);
+- a three-second callback timeout;
+- a per-`runId` async mutex (`withRunEventLock`) on the backend callback receiver.
 
-The LangGraph caller is not blocked waiting for callback delivery.
+The LangGraph caller is not blocked waiting for callback delivery while strictly preserving trace ordering under concurrent runs.
 
 ### HTTP callback batching
 
